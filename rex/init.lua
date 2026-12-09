@@ -50,12 +50,51 @@ rex.bind(leader .. "n", "client.tab.next")
 rex.bind(leader .. "p", "client.tab.previous")
 rex.bind(leader .. ",", "client.tab.rename")
 rex.bind(leader .. "shift+7", "client.tab.close") -- &
--- Last session, like tmux's prefix L (switch-client -l). Rex for Mac runs
--- every action from its own init.lua, even for remote sessions, and sets
--- ctx.server to the remote server. So we record {server, session} pairs and
--- can jump between hosts. iOS runs actions on the session's server, where
--- ctx.server is absent. Only switches made through these bindings are seen:
--- Rex sends no event when the app changes session, so sidebar clicks are missed.
+-- Last session, like tmux's prefix L (switch-client -l).
+--
+-- How Rex runs these actions:
+-- * Rex for Mac runs every action from the Mac's own init.lua, even for a
+--   session on another host. Then ctx.server is that host's label (such as
+--   "10.145.13.230"), and ctx.client_id is the app's ID on the Mac's server.
+-- * Rex for iOS has no bundled server, so its actions run in the init.lua of
+--   the server that owns the session, and ctx.server is absent.
+-- * rex.call goes to the server that owns the current session, not the one
+--   running this Lua. So from a remote session, the Mac's own server can't be
+--   reached with rex.call.
+-- * session.select only finds sessions on the server the request comes
+--   through, so the switch has to go through the server that owns the target.
+-- * The app has a different client ID on each server it's connected to.
+--
+-- So we record {server, session}, with "" meaning the server running this Lua,
+-- and switch by asking the app, through the owning server, to show it.
+--
+-- Only switches made through these bindings are seen: Rex sends no event when
+-- the app changes session, so sidebar clicks are missed.
+--
+-- WORKAROUNDS FOR THE MAC'S OLDER REX (clean up once it's upgraded)
+-- Written against Rex for Mac 1.0.1-preview.1, whose bundled server and CLI
+-- are 0.1.0-preview.20 (API revision 16). The Linux server is 1.0.1 (API 31).
+-- Check with `rex version` on the Mac. The older server's Lua only has
+-- rex.client.queue: rex.client.perform and rex.client.inspect, which the 1.0
+-- docs say always go to the server running the Lua, are missing. Without them,
+-- the only way to reach the Mac's own server from a remote session is the
+-- rex CLI on this machine, run with rex.exec. That's what these are for:
+-- 1. rex_bin: actions run with the Rex server's PATH, which doesn't include
+--    the CLI, so it's looked up by full path (app bundle on the Mac,
+--    /usr/bin/rex on Linux).
+-- 2. list_on(""): `rex ls` / `rex client ls` through the CLI. With 1.0, use
+--    rex.client.inspect() for our label, and drop the session check for ""
+--    (let session.select fail instead).
+-- 3. select_on(""): `rex -C <client> do session.select` through
+--    rex.exec.start, detached so the app isn't asked to switch while it's
+--    still waiting on this action. With 1.0, try
+--    rex.client.perform{ action = "session.select", args = { session_id = ... } }.
+-- 4. The CLI fallback for other servers (rex -S HOST) when rex.server(HOST)
+--    isn't available: an action run from the CLI, not from the app, gets no
+--    server list. It's slow (a new ssh connection per call) but only used
+--    then. It isn't specific to the old version, so it can probably stay.
+-- After upgrading, test from a remote session and a local one before deleting
+-- anything: none of the 1.0 replacements have been tried here.
 local last_file = os.getenv("HOME") .. "/.cache/rex-last-session"
 
 local function here(ctx)
@@ -82,28 +121,94 @@ local function same(a, b)
   return a.server == b.server and a.session == b.session
 end
 
+-- Workaround 1: the rex CLI by full path.
+local rex_bin = (function()
+  local home = os.getenv("HOME")
+  for _, path in ipairs({
+    home .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+    "/usr/bin/rex", "/usr/local/bin/rex", "/opt/homebrew/bin/rex", home .. "/.local/bin/rex",
+  }) do
+    local f = io.open(path, "r")
+    if f then f:close(); return path end
+  end
+  return "rex"
+end)()
+
+local function rex_argv(server, ...)
+  local argv = { rex_bin }
+  if server ~= "" then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
+  for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
+  return argv
+end
+
+-- Sessions or clients ("sessions" or "clients") on a server. Other servers
+-- answer through rex.server, over the app's existing connection.
+local function list_on(server, what)
+  local ok, srv = true, nil
+  if server ~= "" then ok, srv = pcall(rex.server, server) end
+  if server == "" or not ok then
+    -- Workarounds 2 and 4: the CLI.
+    local args = what == "sessions" and { "ls", "--json" } or { "client", "ls", "--json" }
+    local r = rex.exec(rex_argv(server, unpack(args)))
+    if not (r and r.ok) then return {} end
+    return (rex.json.decode(r.stdout) or {})[what] or {}
+  end
+  local r = srv.call(what == "sessions" and "session.list" or "client.list")
+  return (r or {})[what] or {}
+end
+
+-- The app's client ID on a server: find its label from its ID here, then the
+-- connected app with that label there.
+local function app_on(server, client_id)
+  if server == "" then return client_id end
+  local label
+  for _, c in ipairs(list_on("", "clients")) do
+    if c.client_id == client_id then label = c.info and c.info.label end
+  end
+  if not label then return end
+  for _, c in ipairs(list_on(server, "clients")) do
+    local info = c.info or {}
+    if info.kind == "app" and info.label == label and c.connection_state ~= "lost" then
+      return c.client_id
+    end
+  end
+end
+
 -- Whether the remembered session still exists on its server.
 local function exists(loc)
-  local call = rex.call
-  if loc.server ~= "" then
-    local ok, srv = pcall(rex.server, loc.server)
-    if not ok then return false end
-    call = srv.call
-  end
-  for _, s in ipairs((call("session.list") or {}).sessions or {}) do
+  for _, s in ipairs(list_on(loc.server, "sessions")) do
     if s.session_id == loc.session then return true end
   end
   return false
 end
 
--- Record the session being left, then run the app's own session action.
-local function remembering(client_action)
-  return function(ctx)
-    write_last(here(ctx))
-    rex.client.queue(client_action)
-    return true
+-- Ask the app, through the server that owns the session, to show it.
+local function select_on(server, client, session)
+  local ok, srv = true, nil
+  if server ~= "" then ok, srv = pcall(rex.server, server) end
+  if server == "" or not ok then
+    -- Workarounds 3 and 4: the CLI, detached.
+    local _, err = rex.exec.start(rex_argv(server, "-C", client, "do", "session.select",
+      "session_id=" .. session), { detach = true })
+    return err
   end
+  local _, err = srv.call("client.perform", {
+    client_id = client, action = "session.select", args = { session_id = session },
+  })
+  return err
 end
+
+-- Record the session being left, then run the app's own session action.
+-- This has to be an action: rex.client.queue doesn't work in a bound function.
+rex.action{
+  name = "remember_session",
+  title = "Remember Session, Then",
+  args = { then_action = "string" },
+  run = function(ctx, args)
+    write_last(here(ctx))
+    rex.client.queue(args.then_action)
+  end,
+}
 
 rex.action{
   name = "last_session",
@@ -112,16 +217,17 @@ rex.action{
   run = function(ctx)
     local cur, prev = here(ctx), read_last()
     if not prev or same(prev, cur) or not exists(prev) then return end
+    local client = app_on(prev.server, ctx.client_id)
+    if not client then error("no Rex app found on " .. prev.server, 0) end
+    local err = select_on(prev.server, client, prev.session)
+    if err then error(err, 0) end
     write_last(cur)
-    -- If session.select can't reach another host's session on the Mac,
-    -- uncomment this to connect to that host first:
-    -- if prev.server ~= cur.server and prev.server ~= "" then
-    --   rex.client.queue("client.host.connect", { host = prev.server })
-    -- end
-    rex.client.queue("session.select", { session_id = prev.session })
   end,
 }
 
+local function remembering(client_action)
+  return "remember_session", { then_action = client_action }
+end
 rex.bind(leader .. "s", remembering("session.switch"))
 rex.bind(leader .. "f", remembering("session.switch")) -- closest thing to tmux-sessionizer
 rex.bind(leader .. "shift+9", remembering("session.next"))     -- tmux prefix )
